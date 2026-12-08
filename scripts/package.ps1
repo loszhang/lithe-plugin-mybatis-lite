@@ -1,4 +1,4 @@
-# 打包 Lithe 插件：生成 dist/<version>/mybatis-lite-<version>-windows-x64.zip
+﻿# 打包 Lithe 插件：生成 dist/<version>/mybatis-lite-<version>-windows-x64.zip
 # 用法：pwsh -File scripts/package.ps1
 # 注意：Lithe 宿主会用 ValidatePath 拒绝含反斜杠的 ZIP 条目名，因此必须用
 # System.IO.Compression 逐个创建以 "/" 分隔的条目，而不是 Compress-Archive。

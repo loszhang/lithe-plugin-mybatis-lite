@@ -1,4 +1,4 @@
-# 生成自定义插件源所需的 lithe-plugin-index.json
+﻿# 生成自定义插件源所需的 lithe-plugin-index.json
 # 用法：pwsh -File scripts/make-index.ps1 -RepoUrl https://github.com/<你的用户名>/lithe-plugin-mybatis-lite
 # 前置：已在仓库发布正式 Release，资产为 dist/<version>/mybatis-lite-<version>-windows-x64.zip
 param(

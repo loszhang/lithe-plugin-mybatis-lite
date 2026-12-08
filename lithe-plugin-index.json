@@ -1,0 +1,39 @@
+{
+    "schemaVersion":  0,
+    "plugins":  [
+                    {
+                        "id":  "io.github.lithe-idea.mybatis-lite",
+                        "name":  "MyBatis Lite",
+                        "author":  "Lithe Community",
+                        "repository":  "https://github.com/loszhang/lithe-plugin-mybatis-lite",
+                        "homepage":  "https://github.com/loszhang/lithe-plugin-mybatis-lite",
+                        "description":  "轻量 MyBatis 插件：Mapper 接口与 XML statement 之间 gutter 箭头互跳，不依赖 JDK/JDT LS。",
+                        "tags":  [
+                                     "java",
+                                     "mybatis",
+                                     "mapper",
+                                     "navigation"
+                                 ],
+                        "license":  "Apache-2.0",
+                        "versions":  [
+                                         {
+                                             "version":  "0.1.3",
+                                             "pluginAPIVersion":  0,
+                                             "requires":  {
+                                                              "backend":  0
+                                                          },
+                                             "releaseDate":  "2026-12-08",
+                                             "downloads":  [
+                                                               {
+                                                                   "platforms":  [
+                                                                                     "windows-x64"
+                                                                                 ],
+                                                                   "downloadURL":  "https://github.com/loszhang/lithe-plugin-mybatis-lite/releases/download/v0.1.3/mybatis-lite-0.1.3-windows-x64.zip",
+                                                                   "sha256":  "c2c45e5f47f3fd6551640cdf4039792dc539f4ba0b9eeef2b11a80dfcb9d66d4"
+                                                               }
+                                                           ]
+                                         }
+                                     ]
+                    }
+                ]
+}
