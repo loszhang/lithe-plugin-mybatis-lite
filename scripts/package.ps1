@@ -26,9 +26,13 @@ if (Test-Path $zip) { Remove-Item -Force $zip }
 $idPrefix = $pluginId + "/"
 $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
 try {
+    # manifest 的 launch.path 写的是无扩展名 "bin/lithe-plugin-mybatis-lite"，
+    # 宿主 Windows 端 ResolveExecutable 按字面找文件，不自动补 .exe。
+    # 因此同时放进带 .exe 和无扩展名两份，任一解析方式都能命中。
     foreach ($item in @(
         @{ Src = "$root/plugin.json";  Name = "${idPrefix}plugin.json" },
         @{ Src = $exe;                 Name = "${idPrefix}bin/lithe-plugin-mybatis-lite.exe" },
+        @{ Src = $exe;                 Name = "${idPrefix}bin/lithe-plugin-mybatis-lite" },
         @{ Src = "$root/LICENSE";      Name = "${idPrefix}LICENSE" },
         @{ Src = "$root/README.md";    Name = "${idPrefix}README.md" }
     )) {

@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.mybatis-lite",
   "displayName": "MyBatis Lite",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "pluginAPIVersion": 0,
   "requires": {
     "backend": 0
@@ -27,7 +27,6 @@
     "launch": {
       "kind": "packaged",
       "path": "bin/lithe-plugin-mybatis-lite"
-    },
-    "arguments": ["--state", "${stateDir}"]
+    }
   }
 }

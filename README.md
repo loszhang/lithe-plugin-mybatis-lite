@@ -46,7 +46,9 @@ Rust SDK 依赖 `Lithe-IDEA/Lithe-core-rust` 的 `main` 分支（Rust SDK 暂无
 （`desktop-v*` 预发布版）。
 
 - **直接装 zip**（已实测）：在 Lithe 的插件页选择从文件安装，选中
-  `dist/0.1.0/mybatis-lite-0.1.0-windows-x64.zip`，确认权限弹窗后启用。
+  `dist/<version>/mybatis-lite-<version>-windows-x64.zip`，确认权限弹窗后启用。
+  **重装必须先卸载旧版本**：宿主拒绝同版本重复安装（报 `plugin package is already installed`）。
+  另需先关闭并重启 Lithe，否则旧的 backend 进程仍占用插件目录。
 - 也可以走插件源：把 zip 发到 GitHub Release，用 `scripts/make-index.ps1 -RepoUrl <仓库 URL>`
   生成 `lithe-plugin-index.json` 放到仓库根，再在「设置 → 插件 → 插件市场 → 插件仓库」里添加该仓库 URL。
 
