@@ -17,7 +17,7 @@
                         "license":  "Apache-2.0",
                         "versions":  [
                                          {
-                                             "version":  "0.2.1",
+                                             "version":  "0.2.2",
                                              "pluginAPIVersion":  0,
                                              "requires":  {
                                                               "backend":  0
@@ -28,8 +28,8 @@
                                                                    "platforms":  [
                                                                                      "windows-x64"
                                                                                  ],
-                                                                   "downloadURL":  "https://github.com/loszhang/lithe-plugin-mybatis-lite/releases/download/v0.2.1/mybatis-lite-0.2.1-windows-x64.zip",
-                                                                   "sha256":  "98644d850e712cfb3dbc3d64a5b77d50e751f732bb5853c7e5fd5437dc54b097"
+                                                                   "downloadURL":  "https://github.com/loszhang/lithe-plugin-mybatis-lite/releases/download/v0.2.2/mybatis-lite-0.2.2-windows-x64.zip",
+                                                                   "sha256":  "c750f9ca644177726d3606075532c0c93591ca4d9d67e39e8b631499a8f99286"
                                                                }
                                                            ]
                                          }
