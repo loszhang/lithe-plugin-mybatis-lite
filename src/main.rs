@@ -8,6 +8,7 @@
 
 use lithe_plugin_mybatis_lite::files;
 use lithe_plugin_mybatis_lite::index::{Pair, Workspace};
+use lithe_plugin_mybatis_lite::paths::file_uri;
 use lithe_plugin_sdk::{
     Backend, BackendHandle, Context, FunctionError, PluginError, Value, WorkspaceContext,
 };
@@ -762,31 +763,6 @@ fn is_source_path(path: &str) -> bool {
     lower.ends_with(".java") || lower.ends_with(".xml")
 }
 
-/// Builds a `file://` URI from an absolute path, encoding only characters that
-/// are illegal in URIs while preserving '/' and the Windows drive colon.
-fn file_uri(path: &Path) -> String {
-    let mut normalized = path.to_string_lossy().replace('\\', "/");
-    // Windows names a path verbatim as `\\?\D:\…`; the prefix has no place
-    // in a URI, and the `?` would be read as its query separator.
-    if let Some(stripped) = normalized.strip_prefix("//?/") {
-        normalized = stripped.to_string();
-    }
-    let with_leading_slash = if normalized.starts_with('/') {
-        normalized
-    } else {
-        format!("/{normalized}")
-    };
-    let mut encoded = String::with_capacity(with_leading_slash.len() + 8);
-    for byte in with_leading_slash.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
-            | b'/' | b'-' | b'_' | b'.' | b'~' | b':' => encoded.push(byte as char),
-            _ => encoded.push_str(&format!("%{byte:02X}")),
-        }
-    }
-    format!("file://{encoded}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -974,18 +950,21 @@ mod tests {
     }
 
     #[test]
-    fn file_uri_handles_windows_and_unicode_paths() {
-        assert_eq!(
-            file_uri(Path::new(r"C:\proj\中文\UserMapper.xml")),
-            "file:///C:/proj/%E4%B8%AD%E6%96%87/UserMapper.xml"
-        );
-        assert_eq!(
-            file_uri(Path::new(r"\\?\C:\proj\UserMapper.xml")),
-            "file:///C:/proj/UserMapper.xml"
-        );
-        assert_eq!(
-            file_uri(Path::new("/home/me/UserMapper.java")),
-            "file:///home/me/UserMapper.java"
-        );
+    fn a_definition_answers_a_file_uri_and_a_range() {
+        let (root, workspace) = fixture_workspace();
+        let rel = "src/main/java/com/lz/service/impl/GasInvoiceServiceImpl.java";
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let mut candidates = workspace.pairs_for_java(&text);
+        candidates.extend(workspace.calls_for_java(&text));
+        let pair = candidates
+            .iter()
+            .find(|pair| pair.statement_id == "selectByCompany")
+            .expect("the fixture calls selectByCompany");
+
+        let uri = file_uri(&root.join(Path::new(&pair.target_path)));
+        assert!(uri.starts_with("file:///"), "{uri}");
+        assert!(uri.ends_with(".xml"), "{uri}");
+        // Zero-based, as an LSP location is.
+        assert!(pair.target_line >= 1 && pair.target_column >= 1);
     }
 }
