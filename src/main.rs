@@ -334,7 +334,7 @@ impl Service {
             actions.push(json!({
                 "id": format!("mybatis-lite-{index}"),
                 "title": title,
-                "icon": "link",
+                "icon": "run",
                 "range": {
                     "start": { "line": start_line, "column": start_column },
                     "end": { "line": start_line, "column": start_column + 1 }
