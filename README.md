@@ -42,29 +42,38 @@ Rust SDK 依赖 `Lithe-IDEA/Lithe-core-rust` 的 `main` 分支（Rust SDK 暂无
 
 ## 安装
 
-**Lithe 没有「从本地 zip 安装」按钮**，插件必须来自插件源（marketplace）。本插件尚未收录进官方
-Lithe Store，所以要通过**自定义插件源**安装。插件 ID：`io.github.lithe-idea.mybatis-lite`。
+插件 ID：`io.github.lithe-idea.mybatis-lite`。需要支持插件契约 v0 的新版 Lithe 桌面端
+（`desktop-v*` 预发布版）。
 
-前提：使用支持插件契约 v0 的新版 Lithe 桌面端（`desktop-v*` 预发布版）；旧版 0.x 读不了社区插件源。
+- **直接装 zip**（已实测）：在 Lithe 的插件页选择从文件安装，选中
+  `dist/0.1.0/mybatis-lite-0.1.0-windows-x64.zip`，确认权限弹窗后启用。
+- 也可以走插件源：把 zip 发到 GitHub Release，用 `scripts/make-index.ps1 -RepoUrl <仓库 URL>`
+  生成 `lithe-plugin-index.json` 放到仓库根，再在「设置 → 插件 → 插件市场 → 插件仓库」里添加该仓库 URL。
 
-1. **打包**：本地运行 `pwsh -File scripts/package.ps1`，生成
-   `dist/0.1.0/mybatis-lite-0.1.0-windows-x64.zip`。
-2. **建仓库**：在 GitHub 建一个**公开**仓库（例如 `lithe-plugin-mybatis-lite`），把项目文件推上去。
-3. **发 Release**：在仓库创建**正式 Release**（不是 draft / pre-release），标签 `v0.1.0`，
-   把上一步的 zip 作为资产上传。资产名必须保持 `mybatis-lite-0.1.0-windows-x64.zip`。
-4. **生成索引**：运行
-   `pwsh -File scripts/make-index.ps1 -RepoUrl https://github.com/<你的用户名>/lithe-plugin-mybatis-lite`，
-   生成 `lithe-plugin-index.json`，提交到**仓库根目录**（文件名不能改）。
-5. **在 Lithe 添加源**：设置 → 插件 → 插件市场 → 打开「插件仓库」设置（齿轮）→
-   粘贴第 2 步的仓库 URL（`https://github.com/...`，不需要 index 直接链接）→ 添加 → 选中该源。
-6. **安装**：在插件市场找到 **MyBatis Lite** → 安装 → 在权限确认弹窗里点确认 →
-   到「已安装」页确保插件处于启用状态，必要时重启 Lithe。
+打包命令：`pwsh -File scripts/package.ps1`。升级时递增 `plugin.json` 的 `version` 后重新打包安装。
 
-以后升级：递增 `plugin.json` 的 `version`，重新打包、发新 Release、重跑 `make-index.ps1`，
-Lithe 的插件页会出现更新。
+## 使用
 
-> 手动把 zip 解压到 `%LOCALAPPDATA%\Lithe Desktop\plugins\<id>\<version>\` 也能让宿主识别到包，
-> 但启用状态由应用设置管理，不保证自动启用；建议走上面的插件源流程。
+1. 用 Lithe **打开 Java 项目所在的文件夹**（必须是 workspace，单独打开文件不触发激活）。
+2. Mapper 接口 `.java`：在**抽象方法所在行左侧 gutter** 看到链接图标，提示文字
+   `MyBatis → <statement id>`（例如 `MyBatis → selectById`），点击跳到对应 XML statement。
+3. Mapper `.xml`：在 `<select|insert|update|delete id="...">` 所在行左侧看到
+   `MyBatis → <接口名>.<方法名>`，点击跳回 Java 方法。
+4. 目标文件未打开时会自动打开并定位到对应行。
+
+**索引时机**：首次在 `.java`/`.xml` 里触发箭头收集时，backend 扫描工作区所有 `.java`/`.xml`
+建立配对缓存。之后新增/改名 mapper 文件，需要**切换一次标签页**重新触发收集才会刷新缓存。
+
+箭头不出现时按这个顺序排查：
+
+| 检查项 | 说明 |
+| --- | --- |
+| 是否打开了文件夹 | 单文件不激活插件 |
+| 文件扩展名 | 只处理 `.java` / `.xml` |
+| XML 结构 | 必须是 `<mapper namespace="...">` + `<select\|insert\|update\|delete id="...">` |
+| Java 侧 | 必须是接口里的抽象方法；同名重载只索引第一个 |
+| 索引路径 | 只索引本地工作区，远程工作区不支持 |
+| 宿主版本 | 旧版 Lithe 不提供 `editor/registerActions`，会忽略箭头 |
 
 ## 已知限制
 
