@@ -3,15 +3,21 @@
 //! Ported from Lithe's official `lithe-plugin-java` plugin
 //! (`crates/java-domain/src/languages/mybatis.rs`, Apache-2.0).
 //! Only declaration pairing is kept: no language server, no JDK, no build import.
-//! It walks the workspace file list, pairs XML `<mapper namespace="...">`
-//! statements with Java interface methods of the same name, and returns a
-//! flat table of cross-file locations usable for gutter navigation.
+//!
+//! The workspace index holds the XML half of every pairing: which mapper XML
+//! declares which namespace, and where its statements sit. The Java half is
+//! resolved on demand, because a mapper interface names a namespace that only
+//! one file can match — parsing every source of a large project dominated the
+//! index.
+//!
+//! A collection parses the text the editor holds, so an unsaved change keeps
+//! its arrows and a position always fits the text Core validates against.
 
 use regex::Regex;
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::LazyLock;
 use tree_sitter::{Node, Parser};
 
@@ -25,181 +31,321 @@ static STATEMENT_TAG: LazyLock<Regex> = LazyLock::new(|| {
 static ATTRIBUTE_NAMESPACE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"namespace\s*=\s*["']([^"']+)["']"#).expect("literal pattern is valid")
 });
-static ATTRIBUTE_ID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bid\s*=\s*["']([^"']+)["']"#).expect("literal pattern is valid")
-});
+static ATTRIBUTE_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bid\s*=\s*["']([^"']+)["']"#).expect("literal pattern is valid"));
 
 /// Files above this size are skipped; ordinary mappers stay far below it.
 const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024;
 
-/// One paired mapper method ↔ XML statement. All positions are 0-based UTF-16
-/// (LSP style), ready to hand back to the host in a `reveal.locations` answer.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct Mapping {
-    pub namespace: String,
+/// One statement of a mapper XML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlStatement {
     pub statement_id: String,
     pub kind: String,
+    /// 1-based UTF-16 line of the statement id.
+    pub line: usize,
+    /// 1-based UTF-16 column of the statement id.
+    pub column: usize,
+}
+
+/// A mapper XML: the namespace it declares and the statements it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlMapper {
+    pub namespace: String,
     /// Workspace-relative path, slash-separated.
-    pub java_path: String,
-    pub java_line: usize,
-    pub java_character: usize,
-    pub java_end_character: usize,
+    pub path: String,
+    pub statements: Vec<XmlStatement>,
+}
+
+/// One method a mapper XML can bind to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaMethod {
+    pub name: String,
+    /// 1-based UTF-16 line of the method name.
+    pub line: usize,
+    /// 1-based UTF-16 column of the method name.
+    pub column: usize,
+}
+
+/// A Java type a mapper namespace can name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaType {
+    pub qualified_name: String,
     /// Workspace-relative path, slash-separated.
-    pub xml_path: String,
-    pub xml_line: usize,
-    pub xml_character: usize,
-    pub xml_end_character: usize,
+    pub path: String,
+    pub methods: Vec<JavaMethod>,
 }
 
-#[derive(Clone)]
-struct JavaMethod {
-    name: String,
-    line: usize,
-    column: usize,
-    end_column: usize,
+/// A pairing of a mapper method and an XML statement, as one document sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pair {
+    pub statement_id: String,
+    pub kind: String,
+    /// Where the pairing sits in the collected document.
+    pub source_line: usize,
+    pub source_column: usize,
+    pub source_end_column: usize,
+    /// The file the arrow points at, workspace-relative.
+    pub target_path: String,
+    pub target_line: usize,
+    pub target_column: usize,
 }
 
-#[derive(Clone)]
-struct JavaType {
-    qualified_name: String,
-    path: String,
-    methods: Vec<JavaMethod>,
+/// The index of one workspace root.
+///
+/// The XML half is built once; the Java half is parsed when a document asks
+/// for it and then kept, so a repeated collection costs nothing.
+pub struct Workspace {
+    root: PathBuf,
+    /// Mapper XMLs by the namespace they declare.
+    xml_by_namespace: HashMap<String, Vec<XmlMapper>>,
+    /// Java sources by their file stem.
+    java_by_stem: HashMap<String, Vec<String>>,
+    /// The Java types parsed so far, by their path.
+    java_types: Mutex<HashMap<String, Vec<JavaType>>>,
 }
 
-struct XmlStatement {
-    statement_id: String,
-    kind: String,
-    line: usize,
-    column: usize,
-    end_column: usize,
-}
-
-struct XmlMapper {
-    namespace: String,
-    path: String,
-    statements: Vec<XmlStatement>,
-}
-
-/// Builds the cross-file index. `root` must be an absolute directory.
-/// `paths` are workspace-relative file paths (from `workspace/findFiles`).
-/// `overrides` holds unsaved buffer text keyed by workspace-relative path.
-pub fn build_index(
-    root: &Path,
-    paths: &[String],
-    overrides: &HashMap<String, String>,
-) -> Result<Vec<Mapping>, String> {
-    if !root.is_absolute() || !root.is_dir() {
-        return Err("MyBatis index root must be an existing absolute directory".to_string());
-    }
-
-    let mut parser = Parser::new();
-    let java_parser = parser
-        .set_language(&tree_sitter_java::LANGUAGE.into())
-        .is_ok();
-
-    // XML mappers name every Java type worth parsing. Parse only Java files
-    // whose stem appears in some mapper namespace — parsing all sources
-    // dominated the index on large projects.
-    let mut xml_mappers = Vec::new();
-    let mut java_paths = Vec::new();
-    for raw in paths {
-        let Some(path) = normalize_relative(raw) else {
-            continue;
-        };
-        if !is_mybatis_source_path(&path) {
-            continue;
+impl Workspace {
+    /// Builds the index of `root` from the workspace's Java and XML files.
+    ///
+    /// `paths` are workspace-relative file paths.
+    pub fn build(root: &Path, paths: &[String]) -> Result<Self, String> {
+        if !root.is_absolute() || !root.is_dir() {
+            return Err("MyBatis index root must be an existing absolute directory".to_string());
         }
-        if is_java_path(&path) {
-            java_paths.push(path);
-            continue;
-        }
-        let Some(content) = source_content(root, &path, overrides) else {
-            continue;
-        };
-        if let Some(mapper) = xml_mapper(&slash_path(&path), &content) {
-            xml_mappers.push(mapper);
-        }
-    }
 
-    let mapper_type_names = xml_mappers
-        .iter()
-        .flat_map(|mapper| mapper.namespace.split('.'))
-        .map(str::to_owned)
-        .collect::<HashSet<_>>();
-
-    let mut java_types = Vec::new();
-    if java_parser {
-        for path in java_paths {
-            let names_mapper_type = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| mapper_type_names.contains(stem));
-            if !names_mapper_type {
-                continue;
-            }
-            let Some(content) = source_content(root, &path, overrides) else {
+        let mut xml_by_namespace: HashMap<String, Vec<XmlMapper>> = HashMap::new();
+        let mut java_by_stem: HashMap<String, Vec<String>> = HashMap::new();
+        for raw in paths {
+            let Some(path) = normalize_relative(raw) else {
                 continue;
             };
-            java_types.extend(java_mapper_types(&mut parser, &slash_path(&path), &content));
+            let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+                continue;
+            };
+            if extension.eq_ignore_ascii_case("java") {
+                let stem = path
+                    .file_stem()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                java_by_stem
+                    .entry(stem)
+                    .or_default()
+                    .push(slash_path(&path));
+            } else if extension.eq_ignore_ascii_case("xml") {
+                let Some(content) = source_content(root, &path) else {
+                    continue;
+                };
+                if let Some(mapper) = parse_xml_mapper(&slash_path(&path), &content) {
+                    xml_by_namespace
+                        .entry(mapper.namespace.clone())
+                        .or_default()
+                        .push(mapper);
+                }
+            }
         }
+        for mappers in xml_by_namespace.values_mut() {
+            mappers.sort_by(|left, right| left.path.cmp(&right.path));
+        }
+
+        Ok(Self {
+            root: root.to_path_buf(),
+            xml_by_namespace,
+            java_by_stem,
+            java_types: Mutex::new(HashMap::new()),
+        })
     }
 
-    java_types.sort_by(|a, b| {
-        a.qualified_name
-            .cmp(&b.qualified_name)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    xml_mappers.sort_by(|a, b| {
-        a.namespace
-            .cmp(&b.namespace)
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    /// How many mapper XMLs the index holds.
+    pub fn mapper_count(&self) -> usize {
+        self.xml_by_namespace.values().map(Vec::len).sum()
+    }
 
-    let mut mappings = Vec::new();
-    for mapper in &xml_mappers {
-        let Some(java_type) = java_types
-            .iter()
-            .find(|candidate| candidate.qualified_name == mapper.namespace)
-        else {
-            continue;
+    /// How many namespaces the index holds.
+    pub fn namespace_count(&self) -> usize {
+        self.xml_by_namespace.len()
+    }
+
+    /// The pairings a Java document shows.
+    ///
+    /// `text` is the source the editor holds; its types name the namespaces
+    /// the mapper XMLs declare.
+    pub fn pairs_for_java(&self, text: &str) -> Vec<Pair> {
+        let Some(mut parser) = java_parser() else {
+            return Vec::new();
         };
+        let mut pairs = Vec::new();
+        for java_type in parse_java_types(&mut parser, "", text) {
+            let Some(mappers) = self.xml_by_namespace.get(&java_type.qualified_name) else {
+                continue;
+            };
+            for mapper in mappers {
+                for statement in &mapper.statements {
+                    let Some(method) = java_type
+                        .methods
+                        .iter()
+                        .find(|method| method.name == statement.statement_id)
+                    else {
+                        continue;
+                    };
+                    pairs.push(Pair {
+                        statement_id: statement.statement_id.clone(),
+                        kind: statement.kind.clone(),
+                        source_line: method.line,
+                        source_column: method.column,
+                        source_end_column: method.column
+                            + statement.statement_id.encode_utf16().count(),
+                        target_path: mapper.path.clone(),
+                        target_line: statement.line,
+                        target_column: statement.column,
+                    });
+                }
+            }
+        }
+        pairs
+    }
+
+    /// The pairings an XML document shows.
+    ///
+    /// The namespace of the mapper names the Java interface; only the file
+    /// whose stem matches a segment of that namespace can hold it.
+    pub fn pairs_for_xml(&self, text: &str) -> Vec<Pair> {
+        let Some(mapper) = parse_xml_mapper("", text) else {
+            return Vec::new();
+        };
+        let Some(java_type) = self.java_type_of(&mapper.namespace) else {
+            return Vec::new();
+        };
+        let mut pairs = Vec::new();
         for statement in &mapper.statements {
             let Some(method) = java_type
                 .methods
                 .iter()
-                .find(|candidate| candidate.name == statement.statement_id)
+                .find(|method| method.name == statement.statement_id)
             else {
                 continue;
             };
-            mappings.push(Mapping {
-                namespace: mapper.namespace.clone(),
+            pairs.push(Pair {
                 statement_id: statement.statement_id.clone(),
                 kind: statement.kind.clone(),
-                java_path: java_type.path.clone(),
-                java_line: method.line,
-                java_character: method.column,
-                java_end_character: method.end_column,
-                xml_path: mapper.path.clone(),
-                xml_line: statement.line,
-                xml_character: statement.column,
-                xml_end_character: statement.end_column,
+                source_line: statement.line,
+                source_column: statement.column,
+                source_end_column: statement.column
+                    + statement.statement_id.encode_utf16().count(),
+                target_path: java_type.path.clone(),
+                target_line: method.line,
+                target_column: method.column,
             });
         }
+        pairs
     }
-    mappings.sort_by(|a, b| {
-        a.namespace
-            .cmp(&b.namespace)
-            .then_with(|| a.statement_id.cmp(&b.statement_id))
-            .then_with(|| a.xml_path.cmp(&b.xml_path))
-            .then_with(|| a.xml_line.cmp(&b.xml_line))
-            .then_with(|| a.java_path.cmp(&b.java_path))
-            .then_with(|| a.java_line.cmp(&b.java_line))
-    });
-    Ok(mappings)
+
+    /// The Java type a namespace names.
+    fn java_type_of(&self, namespace: &str) -> Option<JavaType> {
+        for segment in namespace.split('.') {
+            let Some(paths) = self.java_by_stem.get(segment) else {
+                continue;
+            };
+            for path in paths {
+                for java_type in self.java_types_of(path) {
+                    if java_type.qualified_name == namespace {
+                        return Some(java_type);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The types a Java file declares, parsed once and then kept.
+    fn java_types_of(&self, path: &str) -> Vec<JavaType> {
+        {
+            let cache = self.java_types.lock().unwrap();
+            if let Some(types) = cache.get(path) {
+                return types.clone();
+            }
+        }
+        let types = match source_content(&self.root, Path::new(path)) {
+            Some(content) => match java_parser() {
+                Some(mut parser) => parse_java_types(&mut parser, path, &content),
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        self.java_types
+            .lock()
+            .unwrap()
+            .insert(path.to_string(), types.clone());
+        types
+    }
 }
 
-fn java_mapper_types(parser: &mut Parser, path: &str, source: &str) -> Vec<JavaType> {
+/// Parses a mapper XML. `None` when the text is not a mapper.
+pub fn parse_xml_mapper(path: &str, source: &str) -> Option<XmlMapper> {
+    let comments = XML_COMMENT
+        .find_iter(source)
+        .map(|matched| matched.range())
+        .collect::<Vec<_>>();
+    let mapper = MAPPER_TAG.captures_iter(source).find(|capture| {
+        capture
+            .get(0)
+            .is_some_and(|matched| !in_ranges(&comments, matched.start()))
+    })?;
+    let attributes = mapper.get(1)?.as_str();
+    let namespace = ATTRIBUTE_NAMESPACE
+        .captures(attributes)
+        .and_then(|capture| capture.get(1))
+        .map(|value| value.as_str().trim().to_string())
+        .filter(|value| !value.is_empty())?;
+    let mapper_end = mapper.get(0)?.end();
+    let mut statements = Vec::new();
+    for capture in STATEMENT_TAG.captures_iter(source) {
+        let Some(full) = capture.get(0) else {
+            continue;
+        };
+        if full.start() < mapper_end || in_ranges(&comments, full.start()) {
+            continue;
+        }
+        let kind = capture
+            .get(1)
+            .map(|value| value.as_str().to_ascii_lowercase())?;
+        let attributes = capture.get(2).map(|value| value.as_str()).unwrap_or_default();
+        let Some(id_capture) = ATTRIBUTE_ID.captures(attributes) else {
+            continue;
+        };
+        let statement_id = id_capture.get(1)?.as_str().trim().to_string();
+        if statement_id.is_empty() {
+            continue;
+        }
+        let id_start_in_attributes = id_capture.get(1)?.start();
+        let attribute_start = capture
+            .get(2)
+            .map(|value| value.start())
+            .unwrap_or(full.start());
+        let id_start = attribute_start + id_start_in_attributes;
+        let (line, column) = line_column(source, id_start);
+        statements.push(XmlStatement {
+            statement_id,
+            kind,
+            line,
+            column,
+        });
+    }
+    statements.sort_by(|left, right| {
+        left.statement_id
+            .cmp(&right.statement_id)
+            .then_with(|| left.line.cmp(&right.line))
+    });
+    Some(XmlMapper {
+        namespace,
+        path: path.to_string(),
+        statements,
+    })
+}
+
+/// Parses the types a Java source declares.
+pub fn parse_java_types(parser: &mut Parser, path: &str, source: &str) -> Vec<JavaType> {
     let Some(tree) = parser.parse(source, None) else {
         return Vec::new();
     };
@@ -208,6 +354,15 @@ fn java_mapper_types(parser: &mut Parser, path: &str, source: &str) -> Vec<JavaT
     let mut types = Vec::new();
     collect_types(tree.root_node(), path, &package, source, bytes, &mut types);
     types
+}
+
+/// A parser for Java sources.
+pub fn java_parser() -> Option<Parser> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_java::LANGUAGE.into())
+        .ok()?;
+    Some(parser)
 }
 
 fn collect_types(
@@ -279,13 +434,11 @@ fn collect_abstract_methods(
             continue;
         }
         let (line, column) = line_column(source, name_node.start_byte());
-        let (_, end_column) = line_column(source, name_node.end_byte());
         methods.push(JavaMethod {
             name: name.to_string(),
             line,
             // 1-based UTF-16 columns, matching the XML side.
             column,
-            end_column,
         });
     }
 }
@@ -330,97 +483,7 @@ fn qualified_type_name(mut node: Node<'_>, package: &str, bytes: &[u8]) -> Optio
     })
 }
 
-fn xml_mapper(path: &str, source: &str) -> Option<XmlMapper> {
-    let comments = XML_COMMENT
-        .find_iter(source)
-        .map(|matched| matched.range())
-        .collect::<Vec<_>>();
-    let mapper = MAPPER_TAG.captures_iter(source).find(|capture| {
-        capture
-            .get(0)
-            .is_some_and(|matched| !in_ranges(&comments, matched.start()))
-    })?;
-    let attributes = mapper.get(1)?.as_str();
-    let namespace = ATTRIBUTE_NAMESPACE
-        .captures(attributes)
-        .and_then(|capture| capture.get(1))
-        .map(|value| value.as_str().trim().to_string())
-        .filter(|value| !value.is_empty())?;
-    let mapper_end = mapper.get(0)?.end();
-    let mut statements = Vec::new();
-    for capture in STATEMENT_TAG.captures_iter(source) {
-        let Some(full) = capture.get(0) else {
-            continue;
-        };
-        if full.start() < mapper_end || in_ranges(&comments, full.start()) {
-            continue;
-        }
-        let kind = capture
-            .get(1)
-            .map(|value| value.as_str().to_ascii_lowercase())?;
-        let attributes = capture.get(2).map(|value| value.as_str()).unwrap_or_default();
-        let Some(id_capture) = ATTRIBUTE_ID.captures(attributes) else {
-            continue;
-        };
-        let statement_id = id_capture.get(1)?.as_str().trim().to_string();
-        if statement_id.is_empty() {
-            continue;
-        }
-        let id_start_in_attributes = id_capture.get(1)?.start();
-        let attribute_start = capture
-            .get(2)
-            .map(|value| value.start())
-            .unwrap_or(full.start());
-        let id_start = attribute_start + id_start_in_attributes;
-        let (line, column) = line_column(source, id_start);
-        let end_column = column + statement_id.encode_utf16().count();
-        statements.push(XmlStatement {
-            statement_id,
-            kind,
-            line,
-            column,
-            end_column,
-        });
-    }
-    statements.sort_by(|a, b| {
-        a.statement_id
-            .cmp(&b.statement_id)
-            .then_with(|| a.line.cmp(&b.line))
-    });
-    Some(XmlMapper {
-        namespace,
-        path: path.to_string(),
-        statements,
-    })
-}
-
-fn is_java_path(path: &Path) -> bool {
-    path.extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("java"))
-}
-
-fn is_mybatis_source_path(path: &Path) -> bool {
-    match path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("java") => true,
-        Some("xml") => !path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("pom.xml")),
-        _ => false,
-    }
-}
-
-fn source_content(root: &Path, path: &Path, overrides: &HashMap<String, String>) -> Option<String> {
-    let relative = slash_path(path);
-    if let Some(text) = overrides.get(&relative) {
-        return Some(text.clone());
-    }
+fn source_content(root: &Path, path: &Path) -> Option<String> {
     let absolute = root.join(path);
     let metadata = fs::metadata(&absolute).ok()?;
     if !metadata.is_file() || metadata.len() > MAX_SOURCE_BYTES {
@@ -475,65 +538,68 @@ fn line_column(source: &str, byte_offset: usize) -> (usize, usize) {
 mod tests {
     use super::*;
 
+    fn fixture_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    }
+
     #[test]
-    fn builds_a_mapping_from_real_files() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let mappings = build_index(
+    fn a_mapper_and_its_interface_pair_both_ways() {
+        let root = fixture_root();
+        let workspace = Workspace::build(
             &root,
             &[
                 "mapper/UserMapper.java".to_string(),
                 "mapper/UserMapper.xml".to_string(),
             ],
-            &HashMap::new(),
         )
         .unwrap();
-        assert_eq!(mappings.len(), 3, "three statements should pair");
-        let find = mappings
+        assert_eq!(workspace.mapper_count(), 1);
+        assert_eq!(workspace.namespace_count(), 1);
+
+        let java = std::fs::read_to_string(root.join("mapper/UserMapper.java")).unwrap();
+        let pairs = workspace.pairs_for_java(&java);
+        assert_eq!(pairs.len(), 3, "three statements pair with methods");
+        assert!(pairs
             .iter()
-            .find(|mapping| mapping.statement_id == "selectById")
-            .unwrap();
-        assert_eq!(find.namespace, "com.example.mapper.UserMapper");
-        assert_eq!(find.kind, "select");
-        assert_eq!(find.java_path, "mapper/UserMapper.java");
-        assert_eq!(find.xml_path, "mapper/UserMapper.xml");
-        assert!(find.java_line > 0);
-        assert!(find.xml_line > 0);
+            .all(|pair| pair.target_path == "mapper/UserMapper.xml"));
+
+        let xml = std::fs::read_to_string(root.join("mapper/UserMapper.xml")).unwrap();
+        let pairs = workspace.pairs_for_xml(&xml);
+        assert_eq!(pairs.len(), 3);
+        assert!(pairs
+            .iter()
+            .all(|pair| pair.target_path == "mapper/UserMapper.java"));
     }
 
     #[test]
-    fn ignores_pom_xml_and_commented_statements() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let mappings = build_index(
-            &root,
-            &[
-                "mapper/UserMapper.java".to_string(),
-                "mapper/UserMapper.xml".to_string(),
-                "pom.xml".to_string(),
-            ],
-            &HashMap::new(),
-        )
-        .unwrap();
-        assert_eq!(mappings.len(), 3);
+    fn a_pom_is_not_a_mapper() {
+        let root = fixture_root();
+        let workspace = Workspace::build(&root, &["pom.xml".to_string()]).unwrap();
+        assert_eq!(workspace.mapper_count(), 0);
     }
 
     #[test]
-    fn honours_unsaved_overrides() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        let mut overrides = HashMap::new();
-        overrides.insert(
-            "mapper/UserMapper.java".to_string(),
-            "package com.example.mapper;\ninterface UserMapper {\n    int commentedOut();\n}\n"
-                .to_string(),
+    fn commented_statements_are_ignored() {
+        let source = r#"<mapper namespace="com.example.M">
+    <!-- <select id="ghost"/> -->
+    <select id="real"/>
+</mapper>"#;
+        let mapper = parse_xml_mapper("M.xml", source).unwrap();
+        assert_eq!(mapper.statements.len(), 1);
+        assert_eq!(mapper.statements[0].statement_id, "real");
+    }
+
+    #[test]
+    fn a_statement_records_where_its_id_sits() {
+        let source =
+            "<mapper namespace=\"com.example.M\">\n    <select id=\"selectById\"/>\n</mapper>";
+        let mapper = parse_xml_mapper("M.xml", source).unwrap();
+        let statement = &mapper.statements[0];
+        assert_eq!(statement.line, 2);
+        let line = source.split('\n').nth(1).unwrap();
+        assert_eq!(
+            &line[statement.column - 1..statement.column - 1 + "selectById".len()],
+            "selectById"
         );
-        let mappings = build_index(
-            &root,
-            &[
-                "mapper/UserMapper.java".to_string(),
-                "mapper/UserMapper.xml".to_string(),
-            ],
-            &overrides,
-        )
-        .unwrap();
-        assert!(mappings.is_empty(), "no methods match XML statements");
     }
 }

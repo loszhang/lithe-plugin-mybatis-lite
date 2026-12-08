@@ -22,20 +22,31 @@ Java Support 插件里独立出来，常驻内存只有几十 MiB。
 
 ## 原理
 
-1. `onWorkspaceOpen` 后，backend 通过 `workspace/findFiles` 拿所有 `.java` / `.xml` 文件
+1. `onWorkspaceOpen` 后，backend 自己列出工作区的 `.java` / `.xml` 文件
+   （优先 `git ls-files`，非 Git 工作区回退目录遍历）
 2. 用 tree-sitter 解析 Java 接口的抽象方法，用正则解析 XML 的 `<mapper namespace>` +
    `<select|insert|update|delete id>`，按 namespace + 方法名配对
 3. 通过 `editor/registerActions` 在两个方向的符号旁注册 gutter arrow
 4. 点击箭头时 backend 返回 `reveal.locations`，宿主打开并定位到配对文件
 
-索引只在 workspace 根目录变化时重建；编辑器里的未保存文本会用于重新定位箭头。
+索引只在工作区根目录变化时重建；编辑器里的未保存文本会用于重新定位箭头。
+
+> **为什么不用 `workspace/findFiles`？**
+> 它的单页上限和**总量上限都是 200 条**，而一个项目动辄几千个源文件；
+> 它的 `query` 是路径子串匹配而非 glob。用它建索引必然漏文件，
+> 甚至会因 `limit` 越界被宿主直接拒绝（0.1.2 就是栽在这里，collect 报
+> `internal_error`，gutter 一个箭头都没有）。
+> backend 进程就跑在放着工作区的那台机器上，直接读文件系统既没有上限也更快。
 
 ## 构建与测试
 
 ```bash
-cargo test                       # 5 个测试：索引配对、注释忽略、未保存覆盖、UTF-16 定位、URI
+cargo test                       # 12 个单元测试：文件列举、索引配对、注释忽略、UTF-16 定位、action 校验、invoke 信封、URI
 cargo build --release            # 生成 target/release/lithe-plugin-mybatis-lite.exe
 pwsh -File scripts/package.ps1   # 生成 dist/<version>/mybatis-lite-*.zip
+
+# 端到端：真的 spawn backend 进程，走真的 JSON-RPC 帧，模拟宿主
+cargo run --release --example e2e -- target/release/lithe-plugin-mybatis-lite.exe tests/fixtures/real
 ```
 
 Rust SDK 依赖 `Lithe-IDEA/Lithe-core-rust` 的 `main` 分支（Rust SDK 暂无发布 tag）。
@@ -54,17 +65,27 @@ Rust SDK 依赖 `Lithe-IDEA/Lithe-core-rust` 的 `main` 分支（Rust SDK 暂无
 
 打包命令：`pwsh -File scripts/package.ps1`。升级时递增 `plugin.json` 的 `version` 后重新打包安装。
 
+## 权限
+
+| 权限 | 用途 |
+| --- | --- |
+| `backend.launch` | 启动插件自己的 backend 进程 |
+| `documents.read` | `editor.actions` 的前置权限（宿主要求成对声明） |
+| `editor.actions` | 注册 gutter 箭头 |
+| `workspace.metadata` | 读取工作区上下文与根目录路径 |
+
 ## 使用
 
 1. 用 Lithe **打开 Java 项目所在的文件夹**（必须是 workspace，单独打开文件不触发激活）。
-2. Mapper 接口 `.java`：在**抽象方法所在行左侧 gutter** 看到链接图标，提示文字
+2. Mapper 接口 `.java`：在**抽象方法所在行左侧 gutter** 看到箭头图标，提示文字
    `MyBatis → <statement id>`（例如 `MyBatis → selectById`），点击跳到对应 XML statement。
 3. Mapper `.xml`：在 `<select|insert|update|delete id="...">` 所在行左侧看到
-   `MyBatis → <接口名>.<方法名>`，点击跳回 Java 方法。
+   `MyBatis → <statement id>`，点击跳回 Java 方法。
 4. 目标文件未打开时会自动打开并定位到对应行。
 
-**索引时机**：首次在 `.java`/`.xml` 里触发箭头收集时，backend 扫描工作区所有 `.java`/`.xml`
-建立配对缓存。之后新增/改名 mapper 文件，需要**切换一次标签页**重新触发收集才会刷新缓存。
+**索引时机**：backend 在 `onWorkspaceOpen` 后就于后台建好索引，首次打开 `.java`/`.xml`
+时直接命中缓存。之后新增/改名 mapper 文件，最长 5 分钟后（或切换一次标签页触发
+后台刷新后）自动生效。
 
 箭头不出现时按这个顺序排查：
 
@@ -83,15 +104,16 @@ Rust SDK 依赖 `Lithe-IDEA/Lithe-core-rust` 的 `main` 分支（Rust SDK 暂无
 %LOCALAPPDATA%\Lithe Desktop\logs\sessions\<最新会话>\plugins\io.github.lithe-idea.mybatis-lite\host.log
 ```
 
-`operation=mybatisLite.collect` 出现 `code=internal_error` 说明后端抛错（0.1.1 及更早版本
-曾因 `workspace/findFiles` 没带 workspace context 直接失败）；没有这条记录说明 collect 没被调用，
-问题在注册或选择器。
+- `operation=mybatisLite.collect` 出现 `code=internal_error`：backend 抛错。
+  0.1.2 就是这样：它用 `workspace/findFiles` 且 `limit` 越界，被宿主拒绝。
+  0.1.3 起错误会带上真实原因（`mybatisLite.indexFailed` 等 code）出现在日志里。
+- 完全没有这条记录：collect 没被调用，问题在注册或选择器。
 
 ## 已知限制
 
-- 索引按工作区根目录缓存：新增 mapper 文件后需要切换一次标签页触发 collect 才会重新定位
 - 同名重载方法只保留第一个（与官方 mybatis.rs 一致）
 - `.jsp` 内的 SQL 不处理
+- Java 接口在外部依赖 jar 里（工作区没有源码）时，XML 侧配不上
 - 宿主需支持 `editor/registerActions`；旧版 Lithe 会直接忽略本插件的 gutter 箭头
 
 ## 许可
