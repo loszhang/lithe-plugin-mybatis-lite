@@ -148,6 +148,28 @@ if !server.features[featureImplementation] {
   0.1.3 起错误会带上真实原因（`mybatisLite.indexFailed` 等 code）出现在日志里。
 - 完全没有这条记录：collect 没被调用，问题在注册或选择器。
 
+### 诊断文件
+
+快捷键跳到 XML 失败时，插件会把每次 `definition` 的判定写进系统临时目录：
+
+```
+%TEMP%\mybatis-lite-diag.log
+```
+
+每行包含文档路径、请求位置、候选数量、是否命中，以及索引在该文件里看到的东西：
+
+```
+definition src/.../FeeGasInvoiceService.java at 88:31 candidates=3 hit=false | \
+  pkg=com.lz.service.impl vars=[consumeMapper:com.lz.dao.TFeeGasConsumeMapper] \
+  calls=[88:31 selectByPlatformOrderNos->-] namespaces=257
+```
+
+- `vars=` 为空 → 没认出 mapper 变量（类型解析失败）
+- `calls=` 里出现 `方法名->-` → 变量认出来了，但 XML 里没有同名 statement
+- `hit=false` → 光标位置不在方法名上
+
+文件上限 200 KB，超出会重写。
+
 ## 已知限制
 
 - 同名重载方法只保留第一个（与官方 mybatis.rs 一致）

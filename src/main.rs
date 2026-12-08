@@ -247,6 +247,7 @@ impl Service {
             .supports("lithe/host/editor/registerProviders")
             .unwrap_or(false)
         {
+            diag("registerProviders supports=false");
             return None;
         }
         let answer = host.request(
@@ -262,8 +263,13 @@ impl Service {
             }),
         );
         match answer {
-            Ok(answer) => answer["subscriptionID"].as_str().map(str::to_string),
+            Ok(answer) => {
+                let id = answer["subscriptionID"].as_str().map(str::to_string);
+                diag(format!("registerProviders ok subscription={id:?}"));
+                id
+            }
             Err(error) => {
+                diag(format!("registerProviders failed: {error}"));
                 eprintln!("mybatis-lite: definition provider not registered: {error}");
                 None
             }
@@ -551,8 +557,10 @@ impl Service {
             })?;
         let text = snapshot["text"].as_str().unwrap_or_default();
         if text.is_empty() {
+            diag("definition without document text");
             return Ok(Value::Null);
         }
+        let path = snapshot["document"]["path"].as_str().unwrap_or_default().to_string();
 
         // Provider positions are zero-based; the index speaks 1-based UTF-16.
         let line = line + 1;
@@ -562,7 +570,14 @@ impl Service {
         // a service calls it. Both answer, so the shortcut works from either.
         let mut candidates = index.pairs_for_java(text);
         candidates.extend(index.calls_for_java(text));
-        let Some(pair) = pair_at(&candidates, line, character) else {
+        let hit = pair_at(&candidates, line, character);
+        diag(format!(
+            "definition {path} at {line}:{character} candidates={} hit={} | {}",
+            candidates.len(),
+            hit.is_some(),
+            index.debug_java(text)
+        ));
+        let Some(pair) = hit else {
             return Ok(Value::Null);
         };
 
@@ -636,6 +651,28 @@ fn read_invoke_target(params: &Value) -> Result<(&str, usize, usize), FunctionEr
     let line = data["line"].as_u64().unwrap_or(1) as usize;
     let character = data["character"].as_u64().unwrap_or(1) as usize;
     Ok((target_path, line, character))
+}
+
+/// Appends a diagnostic line to the OS temp directory.
+///
+/// A provider that answers nothing leaves the host with nothing to show and
+/// no log line either, which makes a silent `null` the hardest failure to
+/// diagnose from outside. The file is bounded and is written only when a
+/// document is collected or a definition is asked for.
+fn diag(message: impl AsRef<str>) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("mybatis-lite-diag.log");
+    let large = std::fs::metadata(&path).map(|meta| meta.len() > 200_000).unwrap_or(false);
+    if large {
+        let _ = std::fs::write(&path, "");
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(file, "{seconds} {}", message.as_ref());
+    }
 }
 
 /// Builds the index of a workspace root.

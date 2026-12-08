@@ -258,8 +258,8 @@ impl Workspace {
         let Some(tree) = parser.parse(text, None) else {
             return Vec::new();
         };
-        let bytes = text.as_bytes();
         let root = tree.root_node();
+        let bytes = text.as_bytes();
         let package = package_name(root, bytes);
         let (imports, wildcards) = import_names(root, bytes);
         let receivers = mapper_receivers(
@@ -273,22 +273,24 @@ impl Workspace {
         if receivers.is_empty() {
             return Vec::new();
         }
-
-        // Java expression trees can be thousands of nodes deep; keep traversal
-        // state on the heap instead of consuming the backend thread's stack.
         let mut calls = Vec::new();
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            if node.kind() == "method_invocation" {
-                if let Some(pair) = call_pair(node, text, &receivers, &self.xml_by_namespace) {
-                    calls.push(pair);
-                }
-            }
-            for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
-                    pending.push(child);
-                }
-            }
+        for site in invocation_sites(root, text) {
+            let Some(namespace) = receivers.get(&site.receiver) else {
+                continue;
+            };
+            let Some((mapper, statement)) = self.statement_of(namespace, &site.method) else {
+                continue;
+            };
+            calls.push(Pair {
+                statement_id: statement.statement_id.clone(),
+                kind: statement.kind.clone(),
+                source_line: site.line,
+                source_column: site.column,
+                source_end_column: site.end_column,
+                target_path: mapper.path.clone(),
+                target_line: statement.line,
+                target_column: statement.column,
+            });
         }
         calls.sort_by(|left, right| {
             left.source_line
@@ -299,6 +301,71 @@ impl Workspace {
             left.source_line == right.source_line && left.source_column == right.source_column
         });
         calls
+    }
+
+    /// What the index can see in one Java source, on a single line.
+    ///
+    /// A provider that answers nothing leaves the host with nothing to show,
+    /// so a silent `null` is the hardest failure to diagnose from the outside.
+    /// This names the package, every mapper-typed variable and every call with
+    /// the statement it reached, or `-` when it reached none.
+    pub fn debug_java(&self, text: &str) -> String {
+        let Some(mut parser) = java_parser() else {
+            return "unparsable".to_string();
+        };
+        let Some(tree) = parser.parse(text, None) else {
+            return "unparsable".to_string();
+        };
+        let root = tree.root_node();
+        let bytes = text.as_bytes();
+        let package = package_name(root, bytes);
+        let (imports, wildcards) = import_names(root, bytes);
+        let receivers = mapper_receivers(
+            root,
+            &package,
+            &imports,
+            &wildcards,
+            bytes,
+            &self.xml_by_namespace,
+        );
+        let mut variables: Vec<String> = receivers
+            .iter()
+            .map(|(name, namespace)| format!("{name}:{namespace}"))
+            .collect();
+        variables.sort();
+        let mut sites: Vec<String> = Vec::new();
+        for site in invocation_sites(root, text) {
+            if !receivers.contains_key(&site.receiver) {
+                continue;
+            }
+            let statement = self
+                .statement_of(&receivers[&site.receiver], &site.method)
+                .map(|(_, statement)| statement.statement_id.clone())
+                .unwrap_or_else(|| "-".to_string());
+            sites.push(format!(
+                "{}:{} {}->{}",
+                site.line, site.column, site.method, statement
+            ));
+        }
+        let summary = format!(
+            "pkg={package} vars=[{}] calls=[{}] namespaces={}",
+            variables.join(" "),
+            sites.join(" "),
+            self.xml_by_namespace.len()
+        );
+        summary
+    }
+
+    /// The XML mapper and statement a namespace and method id name.
+    fn statement_of(&self, namespace: &str, method: &str) -> Option<(&XmlMapper, &XmlStatement)> {
+        for mapper in self.xml_by_namespace.get(namespace)? {
+            for statement in &mapper.statements {
+                if statement.statement_id == method {
+                    return Some((mapper, statement));
+                }
+            }
+        }
+        None
     }
 
     /// The Java type a namespace names.
@@ -643,16 +710,43 @@ fn first_type_identifier(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-/// The pairing of one `receiver.method(...)` call and its XML statement.
-fn call_pair(
-    node: Node<'_>,
-    text: &str,
-    receivers: &HashMap<String, String>,
-    xml: &HashMap<String, Vec<XmlMapper>>,
-) -> Option<Pair> {
+/// One `receiver.method(...)` call site in a Java source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Site {
+    pub receiver: String,
+    pub method: String,
+    /// 1-based UTF-16 position of the method name.
+    pub line: usize,
+    pub column: usize,
+    pub end_column: usize,
+}
+
+/// Every `receiver.method(...)` call site of a source, in document order.
+fn invocation_sites(root: Node<'_>, text: &str) -> Vec<Site> {
     let bytes = text.as_bytes();
+    let mut sites = Vec::new();
+    // Java expression trees can be thousands of nodes deep; keep traversal
+    // state on the heap instead of consuming the backend thread's stack.
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "method_invocation" {
+            if let Some(site) = site_of(node, text, bytes) {
+                sites.push(site);
+            }
+        }
+        for index in (0..node.child_count()).rev() {
+            if let Some(child) = node.child(index) {
+                pending.push(child);
+            }
+        }
+    }
+    sites
+}
+
+/// The receiver, method name and position of one invocation.
+fn site_of(node: Node<'_>, text: &str, bytes: &[u8]) -> Option<Site> {
     let name_node = node.child_by_field_name("name")?;
-    let method = name_node.utf8_text(bytes).ok()?;
+    let method = name_node.utf8_text(bytes).ok()?.to_string();
     let object = node.child_by_field_name("object")?;
     let receiver = match object.kind() {
         "identifier" => object.utf8_text(bytes).ok()?.to_string(),
@@ -666,30 +760,13 @@ fn call_pair(
         }
         _ => return None,
     };
-    let namespace = receivers.get(&receiver)?;
-    let mut found = None;
-    for mapper in xml.get(namespace)? {
-        for statement in &mapper.statements {
-            if statement.statement_id == method {
-                found = Some((mapper, statement));
-                break;
-            }
-        }
-        if found.is_some() {
-            break;
-        }
-    }
-    let (mapper, statement) = found?;
     let (line, column) = line_column(text, name_node.start_byte());
-    Some(Pair {
-        statement_id: statement.statement_id.clone(),
-        kind: statement.kind.clone(),
-        source_line: line,
-        source_column: column,
-        source_end_column: column + method.encode_utf16().count(),
-        target_path: mapper.path.clone(),
-        target_line: statement.line,
-        target_column: statement.column,
+    Some(Site {
+        end_column: column + method.encode_utf16().count(),
+        receiver,
+        method,
+        line,
+        column,
     })
 }
 
