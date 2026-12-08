@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.lz.dao.TFeeGasInvoiceHeaderMapper">
+
+    <resultMap id="BaseResultMap" type="com.lz.entity.TFeeGasInvoiceHeader">
+        <id column="company_id" property="companyId"/>
+        <result column="invoice_id" property="invoiceId"/>
+        <result column="invoice_title" property="invoiceTitle"/>
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        company_id, invoice_id, invoice_title
+    </sql>
+
+    <select id="selectById" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List"/>
+        from t_fee_gas_invoice_header
+        where company_id = #{companyId}
+          and invoice_id = #{invoiceId}
+    </select>
+
+    <select id="selectByCompany" resultMap="BaseResultMap">
+        select
+        <include refid="Base_Column_List"/>
+        from t_fee_gas_invoice_header
+        where company_id = #{companyId}
+    </select>
+
+    <insert id="insertHeader" parameterType="com.lz.entity.TFeeGasInvoiceHeader">
+        insert into t_fee_gas_invoice_header (company_id, invoice_id, invoice_title)
+        values (#{companyId}, #{invoiceId}, #{invoiceTitle})
+    </insert>
+
+    <update id="updateHeader" parameterType="com.lz.entity.TFeeGasInvoiceHeader">
+        update t_fee_gas_invoice_header
+        set invoice_title = #{invoiceTitle}
+        where company_id = #{companyId}
+          and invoice_id = #{invoiceId}
+    </update>
+</mapper>

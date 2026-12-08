@@ -77,6 +77,16 @@ Rust SDK 依赖 `Lithe-IDEA/Lithe-core-rust` 的 `main` 分支（Rust SDK 暂无
 | 索引路径 | 只索引本地工作区，远程工作区不支持 |
 | 宿主版本 | 旧版 Lithe 不提供 `editor/registerActions`，会忽略箭头 |
 
+装好后仍无箭头，先看宿主日志里的 collect 结果：
+
+```
+%LOCALAPPDATA%\Lithe Desktop\logs\sessions\<最新会话>\plugins\io.github.lithe-idea.mybatis-lite\host.log
+```
+
+`operation=mybatisLite.collect` 出现 `code=internal_error` 说明后端抛错（0.1.1 及更早版本
+曾因 `workspace/findFiles` 没带 workspace context 直接失败）；没有这条记录说明 collect 没被调用，
+问题在注册或选择器。
+
 ## 已知限制
 
 - 索引按工作区根目录缓存：新增 mapper 文件后需要切换一次标签页触发 collect 才会重新定位
