@@ -33,7 +33,8 @@
                                                                }
                                                            ]
                                          }
-                                     ]
+                                     ],
+                        "icon":  "https://raw.githubusercontent.com/loszhang/lithe-plugin-mybatis-lite/main/icon.png"
                     }
                 ]
 }

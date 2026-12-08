@@ -1,5 +1,7 @@
 # MyBatis Lite for Lithe
 
+<p align="center"><img src="icon.png" width="96" alt="MyBatis"></p>
+
 一个**不依赖 JDK / JDT LS / Maven / Gradle** 的轻量 MyBatis 插件，只做一件事：
 在 Mapper 接口方法、Service 里的 mapper 调用、XML statement 之间互相跳转。
 
