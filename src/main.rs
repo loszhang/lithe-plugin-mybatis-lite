@@ -557,8 +557,12 @@ impl Service {
         // Provider positions are zero-based; the index speaks 1-based UTF-16.
         let line = line + 1;
         let character = character + 1;
-        let calls = self.index(context)?.calls_for_java(text);
-        let Some(pair) = call_at(&calls, line, character) else {
+        let index = self.index(context)?;
+        // Two places name an XML statement: a mapper interface declares it, and
+        // a service calls it. Both answer, so the shortcut works from either.
+        let mut candidates = index.pairs_for_java(text);
+        candidates.extend(index.calls_for_java(text));
+        let Some(pair) = pair_at(&candidates, line, character) else {
             return Ok(Value::Null);
         };
 
@@ -608,15 +612,15 @@ impl Service {
     }
 }
 
-/// The call a caret position names, when one covers it.
+/// The pairing a caret position names, when one covers it.
 ///
 /// The character may sit anywhere on the method name, including one past its
 /// last letter, so the cursor just after `selectById` still resolves.
-fn call_at(calls: &[Pair], line: usize, character: usize) -> Option<&Pair> {
-    calls.iter().find(|call| {
-        call.source_line == line
-            && character >= call.source_column
-            && character <= call.source_end_column
+fn pair_at(pairs: &[Pair], line: usize, character: usize) -> Option<&Pair> {
+    pairs.iter().find(|pair| {
+        pair.source_line == line
+            && character >= pair.source_column
+            && character <= pair.source_end_column
     })
 }
 
@@ -855,16 +859,37 @@ mod tests {
             .find(|call| call.statement_id == "selectByCompany")
             .expect("the fixture calls selectByCompany");
 
-        assert!(call_at(&calls, call.source_line, call.source_column).is_some());
+        assert!(pair_at(&calls, call.source_line, call.source_column).is_some());
         assert!(
-            call_at(&calls, call.source_line, call.source_end_column).is_some(),
+            pair_at(&calls, call.source_line, call.source_end_column).is_some(),
             "the caret just after the name still resolves"
         );
         assert!(
-            call_at(&calls, call.source_line, call.source_column - 1).is_none(),
+            pair_at(&calls, call.source_line, call.source_column - 1).is_none(),
             "the receiver is not the call"
         );
-        assert!(call_at(&calls, call.source_line + 1, call.source_column).is_none());
+        assert!(pair_at(&calls, call.source_line + 1, call.source_column).is_none());
+    }
+
+    #[test]
+    fn a_caret_on_an_interface_method_also_names_its_statement() {
+        let (root, workspace) = fixture_workspace();
+        let rel = "src/main/java/com/lz/dao/TFeeGasInvoiceHeaderMapper.java";
+        let text = std::fs::read_to_string(root.join(rel)).unwrap();
+        let mut pairs = workspace.pairs_for_java(&text);
+        pairs.extend(workspace.calls_for_java(&text));
+        assert_eq!(pairs.len(), 4, "an interface declares, it does not call");
+
+        let pair = pairs
+            .iter()
+            .find(|pair| pair.statement_id == "selectById")
+            .expect("the fixture declares selectById");
+        let found = pair_at(&pairs, pair.source_line, pair.source_column)
+            .expect("Go to Declaration on a mapper method resolves");
+        assert_eq!(
+            found.target_path,
+            "src/main/resources/mapper/TFeeGasInvoiceHeaderMapper.xml"
+        );
     }
 
     #[test]

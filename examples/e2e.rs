@@ -514,6 +514,33 @@ fn main() {
         println!("definition away from a call -> null");
     }
 
+    // Go to Declaration on a mapper interface method names its statement too,
+    // so the shortcut works from the interface as well as from a service.
+    if let Some(action) = forward.first() {
+        let line = action["range"]["start"]["line"].as_u64().expect("a line");
+        let column = action["range"]["start"]["column"].as_u64().expect("a column");
+        let defined = backend.request(
+            "lithe/function/invoke",
+            json!({
+                "functionID": "mybatisLite.definition",
+                "operationID": "op-5",
+                "params": {
+                    "document": {"documentID": "doc-1", "version": 1},
+                    "position": {"line": line - 1, "character": column - 1}
+                },
+                "context": {"contextID": "ctx-1", "generation": 1}
+            }),
+        );
+        let locations = defined.as_array().expect("the provider answers locations").clone();
+        assert_eq!(locations.len(), 1, "one XML statement per mapper method");
+        let target = locations[0]["uri"].as_str().expect("a uri");
+        assert!(target.ends_with(".xml"), "{target}");
+        println!(
+            "definition from the interface -> {target} at line {}",
+            locations[0]["range"]["start"]["line"]
+        );
+    }
+
     backend.request("shutdown", json!({}));
     println!("e2e ok");
 }

@@ -1,0 +1,25 @@
+fix: definition 也覆盖 Mapper 接口方法本身，升 0.2.1
+
+用户反馈「service 可以跳转到 dao mapper，但是不能再跳转到 xml」。读宿主日志发现两次
+真实原因：
+
+1. 日志里 7 次按下的都是 `action=editor.semantics.implementation`，
+   即 `Ctrl+Alt+B` = `navigate.implementation`，一次 `navigate.declaration` 都没有。
+   这条快捷键在有 Java 语言服务器时由 LSP 独占：`startPluginImplementation` 只在
+   `!server.features[featureImplementation]` 时才会回落到 gutter 车道，
+   而 `applySemanticDefinition` 的 implementation 分支不合并插件结果。
+   Go to Declaration（`ctrl+b` / `f12`）那条路径才会走 `mergeProviderDefinitions`。
+
+2. 即便按了正确快捷键，DAO 接口方法上原来也答不出东西：`definition` 只查了
+   Service 的调用点（`calls_for_java`），没查接口上的方法声明。这是真 bug。
+
+本次修复第 2 点：`definition` 现在把 `pairs_for_java`（接口方法声明）和
+`calls_for_java`（Service 调用点）合并成候选，再用 `pair_at` 定位，
+所以「转到声明」在 Service 调用点和 Mapper 接口方法上都能落到 XML。
+
+验证：
+
+- 单元测试 17 个通过（新增「接口方法能定位到 XML」）
+- e2e 新增从接口触发的 definition 断言，输出
+  `definition from the interface -> ...Mapper.xml at line 29`
+- 用最终打包产物复跑 e2e 通过
