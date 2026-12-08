@@ -2,7 +2,7 @@
   "schemaVersion": 0,
   "id": "io.github.lithe-idea.mybatis-lite",
   "displayName": "MyBatis Lite",
-  "version": "0.1.3",
+  "version": "0.2.0",
   "pluginAPIVersion": 0,
   "requires": {
     "backend": 0
@@ -16,6 +16,7 @@
     "backend.launch",
     "documents.read",
     "editor.actions",
+    "editor.providers",
     "workspace.metadata"
   ],
   "activationEvents": [

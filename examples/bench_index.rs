@@ -45,4 +45,38 @@ fn main() {
             pair.statement_id, pair.target_path, pair.target_line
         );
     }
+
+    // The cost a collect pays on a service: every mapper call it makes.
+    if let Some(service) = paths.iter().find(|path| path.contains("Impl.java")) {
+        let text = std::fs::read_to_string(root.join(service)).expect("service text");
+        let started = Instant::now();
+        let calls = workspace.calls_for_java(&text);
+        println!(
+            "found {} mapper calls in {service} in {:?}",
+            calls.len(),
+            started.elapsed()
+        );
+        for call in calls.iter().take(3) {
+            println!(
+                "  {} -> {}:{}",
+                call.statement_id, call.target_path, call.target_line
+            );
+        }
+    }
+
+    // The cost a definition request pays on a mapper interface: no call sites,
+    // so the whole parse must stay well inside the 1500 ms provider budget.
+    if let Some(interface) = paths
+        .iter()
+        .find(|path| path.contains("/dao/") && path.ends_with(".java"))
+    {
+        let text = std::fs::read_to_string(root.join(interface)).expect("mapper text");
+        let started = Instant::now();
+        let calls = workspace.calls_for_java(&text);
+        println!(
+            "a mapper interface answers {} calls in {:?}",
+            calls.len(),
+            started.elapsed()
+        );
+    }
 }

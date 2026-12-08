@@ -241,6 +241,66 @@ impl Workspace {
         pairs
     }
 
+    /// The mapper calls a Java document makes.
+    ///
+    /// A service names a mapper with a field, a parameter or a local variable
+    /// and calls one of its methods; each call pairs with the XML statement
+    /// that mapper declares. The namespace comes from the declared type and
+    /// the imports, so this needs no JDK, no build import and no language
+    /// server — a `service` / `serviceImpl` file is enough.
+    pub fn calls_for_java(&self, text: &str) -> Vec<Pair> {
+        if self.xml_by_namespace.is_empty() {
+            return Vec::new();
+        }
+        let Some(mut parser) = java_parser() else {
+            return Vec::new();
+        };
+        let Some(tree) = parser.parse(text, None) else {
+            return Vec::new();
+        };
+        let bytes = text.as_bytes();
+        let root = tree.root_node();
+        let package = package_name(root, bytes);
+        let (imports, wildcards) = import_names(root, bytes);
+        let receivers = mapper_receivers(
+            root,
+            &package,
+            &imports,
+            &wildcards,
+            bytes,
+            &self.xml_by_namespace,
+        );
+        if receivers.is_empty() {
+            return Vec::new();
+        }
+
+        // Java expression trees can be thousands of nodes deep; keep traversal
+        // state on the heap instead of consuming the backend thread's stack.
+        let mut calls = Vec::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "method_invocation" {
+                if let Some(pair) = call_pair(node, text, &receivers, &self.xml_by_namespace) {
+                    calls.push(pair);
+                }
+            }
+            for index in (0..node.child_count()).rev() {
+                if let Some(child) = node.child(index) {
+                    pending.push(child);
+                }
+            }
+        }
+        calls.sort_by(|left, right| {
+            left.source_line
+                .cmp(&right.source_line)
+                .then_with(|| left.source_column.cmp(&right.source_column))
+        });
+        calls.dedup_by(|left, right| {
+            left.source_line == right.source_line && left.source_column == right.source_column
+        });
+        calls
+    }
+
     /// The Java type a namespace names.
     fn java_type_of(&self, namespace: &str) -> Option<JavaType> {
         for segment in namespace.split('.') {
@@ -443,6 +503,196 @@ fn collect_abstract_methods(
     }
 }
 
+/// The names a Java source imports: `simple` → `fully.qualified`, plus the
+/// packages a wildcard import covers.
+fn import_names(root: Node<'_>, bytes: &[u8]) -> (HashMap<String, String>, Vec<String>) {
+    let mut explicit = HashMap::new();
+    let mut wildcards = Vec::new();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() != "import_declaration" {
+            continue;
+        }
+        let text = child.utf8_text(bytes).unwrap_or_default().trim().to_string();
+        let name = text
+            .trim_start_matches("import")
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        let name = name.strip_prefix("static").unwrap_or(name).trim();
+        if let Some(prefix) = name.strip_suffix(".*") {
+            if !prefix.is_empty() {
+                wildcards.push(prefix.to_string());
+            }
+        } else if let Some(simple) = name.rsplit('.').next() {
+            if !simple.is_empty() {
+                explicit.insert(simple.to_string(), name.to_string());
+            }
+        }
+    }
+    (explicit, wildcards)
+}
+
+/// Every variable of the source whose declared type is a mapper interface,
+/// mapped to that mapper's namespace.
+fn mapper_receivers(
+    root: Node<'_>,
+    package: &str,
+    imports: &HashMap<String, String>,
+    wildcards: &[String],
+    bytes: &[u8],
+    xml: &HashMap<String, Vec<XmlMapper>>,
+) -> HashMap<String, String> {
+    let mut receivers = HashMap::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        match node.kind() {
+            "field_declaration" | "local_variable_declaration" => {
+                if let Some(namespace) = node
+                    .child_by_field_name("type")
+                    .and_then(|node| first_type_identifier(node))
+                    .and_then(|node| node.utf8_text(bytes).ok())
+                    .and_then(|name| mapper_namespace(name, package, imports, wildcards, xml))
+                {
+                    let mut cursor = node.walk();
+                    for declarator in node.children_by_field_name("declarator", &mut cursor) {
+                        if let Some(name) = declarator
+                            .child_by_field_name("name")
+                            .and_then(|node| node.utf8_text(bytes).ok())
+                        {
+                            receivers.insert(name.to_string(), namespace.clone());
+                        }
+                    }
+                }
+            }
+            "formal_parameter" => {
+                if let Some(namespace) = node
+                    .child_by_field_name("type")
+                    .and_then(|node| first_type_identifier(node))
+                    .and_then(|node| node.utf8_text(bytes).ok())
+                    .and_then(|name| mapper_namespace(name, package, imports, wildcards, xml))
+                {
+                    if let Some(name) = node
+                        .child_by_field_name("name")
+                        .and_then(|node| node.utf8_text(bytes).ok())
+                    {
+                        receivers.insert(name.to_string(), namespace);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for index in (0..node.child_count()).rev() {
+            if let Some(child) = node.child(index) {
+                pending.push(child);
+            }
+        }
+    }
+    receivers
+}
+
+/// The mapper namespace a simple type name names, when one exists.
+///
+/// An explicit import wins, then the file's own package, then a wildcard
+/// import, and only then any namespace whose last segment matches — a project
+/// that keeps mappers in one package needs no imports at all.
+fn mapper_namespace(
+    simple: &str,
+    package: &str,
+    imports: &HashMap<String, String>,
+    wildcards: &[String],
+    xml: &HashMap<String, Vec<XmlMapper>>,
+) -> Option<String> {
+    if let Some(qualified) = imports.get(simple) {
+        if xml.contains_key(qualified) {
+            return Some(qualified.clone());
+        }
+    }
+    if !package.is_empty() {
+        let qualified = format!("{package}.{simple}");
+        if xml.contains_key(&qualified) {
+            return Some(qualified);
+        }
+    }
+    for prefix in wildcards {
+        let qualified = format!("{prefix}.{simple}");
+        if xml.contains_key(&qualified) {
+            return Some(qualified);
+        }
+    }
+    xml.keys()
+        .filter(|namespace| namespace.rsplit('.').next() == Some(simple))
+        .min()
+        .cloned()
+}
+
+/// The first `type_identifier` inside a type node, so `List<UserMapper>` and
+/// `UserMapper` both name their raw type.
+fn first_type_identifier(node: Node<'_>) -> Option<Node<'_>> {
+    let mut pending = vec![node];
+    while let Some(current) = pending.pop() {
+        if current.kind() == "type_identifier" {
+            return Some(current);
+        }
+        for index in (0..current.child_count()).rev() {
+            if let Some(child) = current.child(index) {
+                pending.push(child);
+            }
+        }
+    }
+    None
+}
+
+/// The pairing of one `receiver.method(...)` call and its XML statement.
+fn call_pair(
+    node: Node<'_>,
+    text: &str,
+    receivers: &HashMap<String, String>,
+    xml: &HashMap<String, Vec<XmlMapper>>,
+) -> Option<Pair> {
+    let bytes = text.as_bytes();
+    let name_node = node.child_by_field_name("name")?;
+    let method = name_node.utf8_text(bytes).ok()?;
+    let object = node.child_by_field_name("object")?;
+    let receiver = match object.kind() {
+        "identifier" => object.utf8_text(bytes).ok()?.to_string(),
+        // `this.userMapper.selectById(..)`
+        "field_access" => {
+            let field = object.child_by_field_name("field")?;
+            if field.kind() != "identifier" {
+                return None;
+            }
+            field.utf8_text(bytes).ok()?.to_string()
+        }
+        _ => return None,
+    };
+    let namespace = receivers.get(&receiver)?;
+    let mut found = None;
+    for mapper in xml.get(namespace)? {
+        for statement in &mapper.statements {
+            if statement.statement_id == method {
+                found = Some((mapper, statement));
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let (mapper, statement) = found?;
+    let (line, column) = line_column(text, name_node.start_byte());
+    Some(Pair {
+        statement_id: statement.statement_id.clone(),
+        kind: statement.kind.clone(),
+        source_line: line,
+        source_column: column,
+        source_end_column: column + method.encode_utf16().count(),
+        target_path: mapper.path.clone(),
+        target_line: statement.line,
+        target_column: statement.column,
+    })
+}
+
 fn package_name(root: Node<'_>, bytes: &[u8]) -> String {
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
@@ -569,6 +819,69 @@ mod tests {
         assert!(pairs
             .iter()
             .all(|pair| pair.target_path == "mapper/UserMapper.java"));
+    }
+
+    fn real_workspace() -> (PathBuf, Workspace) {
+        let root = fixture_root().join("real");
+        let workspace = Workspace::build(
+            &root,
+            &[
+                "src/main/java/com/lz/dao/TFeeGasInvoiceHeaderMapper.java".to_string(),
+                "src/main/resources/mapper/TFeeGasInvoiceHeaderMapper.xml".to_string(),
+            ],
+        )
+        .unwrap();
+        (root, workspace)
+    }
+
+    #[test]
+    fn a_service_call_pairs_with_the_xml_statement() {
+        let (root, workspace) = real_workspace();
+        let service = std::fs::read_to_string(
+            root.join("src/main/java/com/lz/service/impl/GasInvoiceServiceImpl.java"),
+        )
+        .unwrap();
+        let calls = workspace.calls_for_java(&service);
+
+        let ids: Vec<&str> = calls.iter().map(|call| call.statement_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["selectById", "selectByCompany", "insertHeader", "updateHeader"],
+            "a field, a `this.` call and a local all reach the XML"
+        );
+        assert!(calls
+            .iter()
+            .all(|call| call.target_path == "src/main/resources/mapper/TFeeGasInvoiceHeaderMapper.xml"));
+
+        // Each position names the method the caller wrote, not the XML id.
+        for call in &calls {
+            let line = service.split('\n').nth(call.source_line - 1).unwrap();
+            let start = call.source_column - 1;
+            let end = start + call.statement_id.len();
+            assert_eq!(&line[start..end], call.statement_id, "{}", call.statement_id);
+        }
+    }
+
+    #[test]
+    fn a_call_on_something_that_is_not_a_mapper_is_ignored() {
+        let (_, workspace) = real_workspace();
+        let service = std::fs::read_to_string(
+            fixture_root().join("real/src/main/java/com/lz/service/impl/GasInvoiceServiceImpl.java"),
+        )
+        .unwrap();
+        // `other.update(null)` calls the service's own type, not a mapper.
+        let unrelated = service
+            .split('\n')
+            .position(|line| line.contains("other.update"))
+            .map(|index| index + 1)
+            .expect("the fixture calls another service");
+        assert!(!workspace
+            .calls_for_java(&service)
+            .iter()
+            .any(|call| call.source_line == unrelated));
+        // A mapper method the XML does not declare has nothing to point at.
+        let unknown = "class S {\n  private TFeeGasInvoiceHeaderMapper m;\n  void f() { m.missing(); }\n}";
+        assert!(workspace.calls_for_java(unknown).is_empty());
     }
 
     #[test]

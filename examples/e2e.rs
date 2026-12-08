@@ -12,10 +12,20 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 /// The workspace the fake host offers.
 struct Host {
     root: PathBuf,
+    /// The documents the backend may read back, as the host holds them.
+    documents: Vec<OpenDocument>,
+}
+
+/// One open document: the id the host names it with, its path and its text.
+struct OpenDocument {
+    id: String,
+    path: String,
+    text: String,
 }
 
 /// A plugin backend under test.
 struct Backend {
+    #[allow(dead_code)]
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -50,9 +60,22 @@ impl Backend {
             stdin,
             stdout,
             next_id: 1,
-            host: Host { root },
+            host: Host {
+                root,
+                documents: Vec::new(),
+            },
             asked: Vec::new(),
         }
+    }
+
+    /// Tells the fake host that a document is open, so a provider that reads
+    /// it back gets the same text the collection saw.
+    fn remember(&mut self, id: &str, path: &str, text: &str) {
+        self.host.documents.push(OpenDocument {
+            id: id.to_string(),
+            path: path.to_string(),
+            text: text.to_string(),
+        });
     }
 
     fn send(&mut self, message: Value) {
@@ -102,15 +125,24 @@ impl Backend {
             "lithe/host/editor/registerActions" => json!({
                 "subscriptionID": "sub-1"
             }),
+            "lithe/host/editor/registerProviders" => json!({
+                "subscriptionID": "sub-2"
+            }),
             "lithe/log" => json!({}),
             "lithe/host/getCapabilities" => json!({
                 "services": {
                     "editor": {
-                        "methods": ["lithe/host/editor/registerActions"],
+                        "methods": [
+                            "lithe/host/editor/registerActions",
+                            "lithe/host/editor/registerProviders"
+                        ],
                         "options": {
                             "actionIcons": HOST_ICONS,
-                            "providerTypes": []
+                            "providerTypes": ["definition"]
                         }
+                    },
+                    "documents": {
+                        "methods": ["lithe/host/documents/getSnapshot"]
                     },
                     "workspace": {
                         "methods": [
@@ -124,6 +156,26 @@ impl Backend {
             }),
             other => panic!("the backend asked for an unsupported method: {other}"),
         }
+    }
+
+    /// The answer to `documents/getSnapshot`: the document and its live text.
+    fn snapshot_answer(&self, params: &Value) -> Value {
+        let id = params["documentID"].as_str().unwrap_or_default();
+        let document = self
+            .host
+            .documents
+            .iter()
+            .find(|document| document.id == id)
+            .unwrap_or_else(|| panic!("the backend read an unknown document: {id}"));
+        json!({
+            "document": {
+                "documentID": document.id,
+                "version": 1,
+                "path": document.path,
+                "languageID": "java"
+            },
+            "text": document.text
+        })
     }
 
     /// Sends a request and returns the answer, answering the host requests
@@ -156,7 +208,11 @@ impl Backend {
             return;
         };
         self.asked.push((request_method.to_string(), message["params"].clone()));
-        let result = self.host_answer(request_method);
+        let result = if request_method == "lithe/host/documents/getSnapshot" {
+            self.snapshot_answer(&message["params"])
+        } else {
+            self.host_answer(request_method)
+        };
         self.send(json!({"jsonrpc": "2.0", "id": request_id, "result": result}));
     }
 
@@ -268,6 +324,9 @@ fn main() {
     let xml_rel = args
         .next()
         .unwrap_or_else(|| "src/main/resources/mapper/TFeeGasInvoiceHeaderMapper.xml".to_string());
+    let service_rel = args.next().unwrap_or_else(|| {
+        "src/main/java/com/lz/service/impl/GasInvoiceServiceImpl.java".to_string()
+    });
     // The host names a folder with an absolute path.
     let root = root
         .canonicalize()
@@ -304,19 +363,34 @@ fn main() {
     );
     println!("registerActions ok: {}", registration);
 
+    // The definition provider is the keyboard half: the host merges its
+    // locations into the language server's answer for Go to Declaration.
+    let providers = backend.wait_for_host_request("lithe/host/editor/registerProviders");
+    assert_eq!(
+        providers["providers"]["definition"]["function"], "mybatisLite.definition",
+        "the provider names the definition function"
+    );
+    assert_eq!(
+        providers["selector"]["fileExtensions"],
+        json!(["java"]),
+        "the provider selects Java documents"
+    );
+    println!("registerProviders ok: {}", providers);
+
     let java_text = std::fs::read_to_string(root.join(&java_rel)).expect("the java file");
     let xml_text = std::fs::read_to_string(root.join(&xml_rel)).expect("the xml file");
+    backend.remember("doc-1", &java_rel, &java_text);
 
     // Core plans the invocation as `{functionID, operationID, params, context}`,
     // where `params` carries the host's argument map.
-    let collect = |backend: &mut Backend, path: &str, text: &str| -> Vec<Value> {
+    let collect = |backend: &mut Backend, document_id: &str, path: &str, text: &str| -> Vec<Value> {
         let answer = backend.request(
             "lithe/function/invoke",
             json!({
                 "functionID": "mybatisLite.collect",
                 "operationID": "op-1",
                 "params": {
-                    "document": {"documentID": "doc-1", "version": 1, "path": path},
+                    "document": {"documentID": document_id, "version": 1, "path": path},
                     "text": text
                 },
                 "context": {"contextID": "ctx-1", "generation": 1}
@@ -328,7 +402,7 @@ fn main() {
             .clone()
     };
 
-    let forward = collect(&mut backend, &java_rel, &java_text);
+    let forward = collect(&mut backend, "doc-1", &java_rel, &java_text);
     println!("java document -> {} actions", forward.len());
     assert_core_accepts(&java_text, &forward);
     for action in &forward {
@@ -343,7 +417,7 @@ fn main() {
         );
     }
 
-    let backward = collect(&mut backend, &xml_rel, &xml_text);
+    let backward = collect(&mut backend, "doc-1", &xml_rel, &xml_text);
     println!("xml document -> {} actions", backward.len());
     assert_core_accepts(&xml_text, &backward);
     for action in &backward {
@@ -379,6 +453,65 @@ fn main() {
         let uri = location["uri"].as_str().expect("a uri");
         assert!(uri.starts_with("file:///"), "{uri}");
         println!("invoke -> {uri} at line {}", location["range"]["start"]["line"]);
+    }
+
+    // The service half: a mapper call in a service gets an arrow, and the
+    // definition provider answers at the same place, which is what puts the
+    // jump on a keyboard shortcut.
+    let service_rel = service_rel;
+    if let Ok(service_text) = std::fs::read_to_string(root.join(&service_rel)) {
+        backend.remember("doc-3", &service_rel, &service_text);
+        let calls = collect(&mut backend, "doc-3", &service_rel, &service_text);
+        println!("service document -> {} actions", calls.len());
+        assert_core_accepts(&service_text, &calls);
+        assert!(!calls.is_empty(), "a mapper call in a service gets an arrow");
+
+        let call = &calls[0];
+        let line = call["range"]["start"]["line"].as_u64().expect("a line");
+        let column = call["range"]["start"]["column"].as_u64().expect("a column");
+        let defined = backend.request(
+            "lithe/function/invoke",
+            json!({
+                "functionID": "mybatisLite.definition",
+                "operationID": "op-3",
+                "params": {
+                    "document": {"documentID": "doc-3", "version": 1},
+                    "position": {"line": line - 1, "character": column - 1}
+                },
+                "context": {"contextID": "ctx-1", "generation": 1}
+            }),
+        );
+        let locations = defined
+            .as_array()
+            .expect("the provider answers locations")
+            .clone();
+        assert_eq!(locations.len(), 1, "one XML statement per call");
+        let target = locations[0]["uri"].as_str().expect("a uri");
+        assert!(
+            target.starts_with("file:///") && target.ends_with(".xml"),
+            "{target}"
+        );
+        println!(
+            "definition -> {target} at line {}",
+            locations[0]["range"]["start"]["line"]
+        );
+
+        // A position that names no call answers nothing, so the host keeps
+        // the language server's own answer.
+        let elsewhere = backend.request(
+            "lithe/function/invoke",
+            json!({
+                "functionID": "mybatisLite.definition",
+                "operationID": "op-4",
+                "params": {
+                    "document": {"documentID": "doc-3", "version": 1},
+                    "position": {"line": 0, "character": 0}
+                },
+                "context": {"contextID": "ctx-1", "generation": 1}
+            }),
+        );
+        assert!(elsewhere.is_null(), "an unrelated caret answers null");
+        println!("definition away from a call -> null");
     }
 
     backend.request("shutdown", json!({}));

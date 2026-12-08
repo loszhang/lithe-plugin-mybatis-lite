@@ -21,7 +21,10 @@ const BACKEND_NAME: &str = "mybatis-lite-backend";
 // IDs that appear in plugin.json / the host protocol.
 const COLLECT_FN: &str = "mybatisLite.collect";
 const INVOKE_FN: &str = "mybatisLite.invoke";
+const DEFINITION_FN: &str = "mybatisLite.definition";
 const ACTION_BINDING: &str = "mybatisLite.gutter";
+/// The id of the `definition` provider registration, unique per context.
+const PROVIDER_BINDING: &str = "mybatis-lite-definitions";
 
 // Contexts are re-synced on `didChangeContexts`; this bounds the retry window
 // during startup while the host finishes opening the workspace.
@@ -58,6 +61,8 @@ struct Service {
 struct Registration {
     generation: u64,
     subscription: lithe_plugin_sdk::Subscription,
+    /// The `editor/registerProviders` subscription of the same context.
+    providers: Option<String>,
 }
 
 use std::collections::HashMap;
@@ -96,6 +101,14 @@ fn main() {
             move |params, context| service.invoke(&params, &context)
         })
         .expect("a valid invoke function ID");
+
+    backend
+        .function(DEFINITION_FN, {
+            let service = Arc::clone(&service);
+            move |params, context| service.definition(&params, &context)
+        })
+        .expect("a valid definition function ID");
+    let _ = backend.suppress_success_diagnostics(DEFINITION_FN);
 
     let sync = Arc::clone(&service);
     backend.on_initialize(move |_| {
@@ -165,7 +178,7 @@ impl Service {
                     registrations.remove(&id);
                 }
             }
-            match host.editor().register_actions(
+            let subscription = match host.editor().register_actions(
                 &context,
                 json!({
                     "id": ACTION_BINDING,
@@ -176,18 +189,24 @@ impl Service {
                     }
                 }),
             ) {
-                Ok(subscription) => {
-                    let mut registrations = self.registrations.lock().unwrap();
-                    registrations.insert(
-                        id,
-                        Registration {
-                            generation: context.generation(),
-                            subscription,
-                        },
-                    );
-                }
+                Ok(subscription) => subscription,
                 Err(_) => continue,
-            }
+            };
+
+            // A `definition` provider is what puts the arrow on the keyboard:
+            // the host merges plugin locations into its own answer for
+            // Go to Declaration. A host without the method keeps the arrows.
+            let providers = self.register_providers(&host, &context);
+
+            let mut registrations = self.registrations.lock().unwrap();
+            registrations.insert(
+                id,
+                Registration {
+                    generation: context.generation(),
+                    subscription,
+                    providers,
+                },
+            );
         }
 
         // Index the workspace while the user is still opening files, so the
@@ -214,13 +233,54 @@ impl Service {
         !seen.is_empty()
     }
 
+    /// Registers the `definition` provider for Java documents.
+    ///
+    /// The host merges plugin locations into the language server's answer for
+    /// Go to Declaration, so a mapper call in a service resolves to its XML
+    /// statement even though no language server knows about MyBatis.
+    fn register_providers(
+        &self,
+        host: &lithe_plugin_sdk::Host,
+        context: &WorkspaceContext,
+    ) -> Option<String> {
+        if !host
+            .supports("lithe/host/editor/registerProviders")
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let answer = host.request(
+            "lithe/host/editor/registerProviders",
+            json!({
+                "context": {
+                    "contextID": context.context_id(),
+                    "generation": context.generation()
+                },
+                "id": PROVIDER_BINDING,
+                "selector": { "fileExtensions": ["java"], "fileNames": [], "languages": [] },
+                "providers": { "definition": { "function": DEFINITION_FN } }
+            }),
+        );
+        match answer {
+            Ok(answer) => answer["subscriptionID"].as_str().map(str::to_string),
+            Err(error) => {
+                eprintln!("mybatis-lite: definition provider not registered: {error}");
+                None
+            }
+        }
+    }
+
     fn shutdown(&self) {
         *self.closed.lock().unwrap() = true;
         let registrations: Vec<Registration> = {
             let mut registrations = self.registrations.lock().unwrap();
             registrations.drain().map(|(_, value)| value).collect()
         };
+        let subscriptions = self.handle.host().subscriptions();
         for registration in registrations {
+            if let Some(id) = registration.providers {
+                let _ = subscriptions.dispose(&id);
+            }
             let _ = registration.subscription.dispose();
         }
     }
@@ -436,8 +496,13 @@ impl Service {
         }
 
         let workspace = self.index(context)?;
-        let pairs = if path.to_ascii_lowercase().ends_with(".java") {
-            workspace.pairs_for_java(text)
+        let is_java = path.to_ascii_lowercase().ends_with(".java");
+        let pairs = if is_java {
+            // A mapper interface declares the statements; a service calls them.
+            // Both point at the same XML.
+            let mut pairs = workspace.pairs_for_java(text);
+            pairs.extend(workspace.calls_for_java(text));
+            pairs
         } else {
             workspace.pairs_for_xml(text)
         };
@@ -445,13 +510,72 @@ impl Service {
         self.refresh_in_background(context);
 
         // The arrow points from the Java interface down to its XML statement,
-        // and from the XML statement up to the interface.
-        let icon = if path.to_ascii_lowercase().ends_with(".java") {
+        // and from the XML statement up to the interface. `navigate-implementations`
+        // is the host's downward navigation lane, which is what Go to
+        // Implementation (Ctrl+Alt+B) triggers when no server answers.
+        let icon = if is_java {
             self.action_icon(&["navigate-implementations", "run"])
         } else {
             self.action_icon(&["navigate-super", "run"])
         };
         Ok(json!({ "actions": build_actions(path, text, &pairs, &icon) }))
+    }
+
+    /// The `definition` provider: where an XML statement sits for a position.
+    ///
+    /// The host calls this with `{document: {documentID, version}, position:
+    /// {line, character}}`, both zero-based, and merges the answer into the
+    /// language server's. The document text is read from the live buffer, so
+    /// an unsaved call site still resolves.
+    fn definition(self: &Arc<Self>, params: &Value, context: &Context) -> Result<Value, FunctionError> {
+        context.check_cancelled()?;
+        let document_id = params["document"]["documentID"].as_str().unwrap_or_default();
+        if document_id.is_empty() {
+            return Ok(Value::Null);
+        }
+        let line = params["position"]["line"].as_u64().unwrap_or(0) as usize;
+        let character = params["position"]["character"].as_u64().unwrap_or(0) as usize;
+
+        let workspace = context.workspace_context().ok_or_else(|| {
+            PluginError::new("mybatisLite.noWorkspace", "Open a workspace first.")
+        })?;
+        let snapshot = context
+            .host()
+            .documents()
+            .get_snapshot(&workspace, json!({ "documentID": document_id }))
+            .map_err(|error| {
+                PluginError::new(
+                    "mybatisLite.snapshotFailed",
+                    format!("MyBatis Lite could not read the document: {error}"),
+                )
+            })?;
+        let text = snapshot["text"].as_str().unwrap_or_default();
+        if text.is_empty() {
+            return Ok(Value::Null);
+        }
+
+        // Provider positions are zero-based; the index speaks 1-based UTF-16.
+        let line = line + 1;
+        let character = character + 1;
+        let calls = self.index(context)?.calls_for_java(text);
+        let Some(pair) = call_at(&calls, line, character) else {
+            return Ok(Value::Null);
+        };
+
+        let root = Self::workspace_root(context)?;
+        let absolute = root.join(Path::new(&pair.target_path));
+        let target_line = pair.target_line.saturating_sub(1);
+        let target_column = pair.target_column.saturating_sub(1);
+        Ok(json!([{
+            "uri": file_uri(&absolute),
+            "range": {
+                "start": { "line": target_line, "character": target_column },
+                "end": {
+                    "line": target_line,
+                    "character": target_column + pair.statement_id.encode_utf16().count()
+                }
+            }
+        }]))
     }
 
     /// Host calls this when an arrow is clicked. Returns a reveal location.
@@ -482,6 +606,18 @@ impl Service {
             }
         }))
     }
+}
+
+/// The call a caret position names, when one covers it.
+///
+/// The character may sit anywhere on the method name, including one past its
+/// last letter, so the cursor just after `selectById` still resolves.
+fn call_at(calls: &[Pair], line: usize, character: usize) -> Option<&Pair> {
+    calls.iter().find(|call| {
+        call.source_line == line
+            && character >= call.source_column
+            && character <= call.source_end_column
+    })
 }
 
 /// Reads the target of a clicked arrow from the host's invoke parameters.
@@ -691,6 +827,44 @@ mod tests {
         let backward = build_actions(xml_rel, &xml_text, &workspace.pairs_for_xml(&xml_text), "navigate-super");
         assert_eq!(backward.len(), 4, "every statement gets an arrow");
         assert_core_accepts(&xml_text, &backward, ".java");
+    }
+
+    #[test]
+    fn a_service_document_gets_arrows_on_its_calls() {
+        let (root, workspace) = fixture_workspace();
+        let service_rel = "src/main/java/com/lz/service/impl/GasInvoiceServiceImpl.java";
+        let text = std::fs::read_to_string(root.join(service_rel)).unwrap();
+        let pairs = workspace.calls_for_java(&text);
+        let actions = build_actions(service_rel, &text, &pairs, "navigate-implementations");
+        assert_eq!(actions.len(), 4, "every mapper call gets an arrow");
+        assert_core_accepts(&text, &actions, ".xml");
+        // The downward navigation lane is what Go to Implementation triggers.
+        assert_eq!(actions[0]["icon"], "navigate-implementations");
+    }
+
+    #[test]
+    fn a_caret_on_a_call_names_it() {
+        let (root, workspace) = fixture_workspace();
+        let text = std::fs::read_to_string(
+            root.join("src/main/java/com/lz/service/impl/GasInvoiceServiceImpl.java"),
+        )
+        .unwrap();
+        let calls = workspace.calls_for_java(&text);
+        let call = calls
+            .iter()
+            .find(|call| call.statement_id == "selectByCompany")
+            .expect("the fixture calls selectByCompany");
+
+        assert!(call_at(&calls, call.source_line, call.source_column).is_some());
+        assert!(
+            call_at(&calls, call.source_line, call.source_end_column).is_some(),
+            "the caret just after the name still resolves"
+        );
+        assert!(
+            call_at(&calls, call.source_line, call.source_column - 1).is_none(),
+            "the receiver is not the call"
+        );
+        assert!(call_at(&calls, call.source_line + 1, call.source_column).is_none());
     }
 
     #[test]
